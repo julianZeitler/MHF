@@ -11,3 +11,4 @@ venv/
 # Logs and outputs
 logs/
 *.png
+*.html
