@@ -129,7 +129,7 @@ def main() -> None:
     for i, (tag, m, Z) in enumerate(rows, start=1):
         Zc = (Z - Z.mean(0))
         _, _, Vh = torch.linalg.svd(Zc, full_matrices=False)
-        P3 = (Zc @ Vh[:3].T).numpy()
+        P3 = (Zc @ Vh[:3].T).cpu().numpy()
         ax = fig.add_subplot(1, n, i, projection="3d")
         ax.scatter(P3[:, 0], P3[:, 1], P3[:, 2], c=th_grid, cmap="hsv", s=6)
         ax.set_title(f"{tag}\norient={m['section_orientation_consistency']} "

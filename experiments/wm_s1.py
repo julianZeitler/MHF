@@ -24,6 +24,7 @@ rollout error vs horizon, action compositionality.
 
 Outputs (figures + results.json + model state) -> logs/<ts>_wm_s1/.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,15 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from runs import run_dir, save_json
+
+# Compute device/dtype. On CUDA we use float32 (consumer GPUs are ~1/64 at
+# fp64, so fp64-on-GPU would be slower than CPU); on CPU we keep float64 for the
+# tangent extraction's conditioning. Environments always generate in float64 on
+# CPU (cheap, reproducible RNG); tensors are cast to (DEVICE, DTYPE) only at the
+# model boundary. Override with MHF_DEVICE=cpu|cuda.
+DEVICE = torch.device(os.environ.get(
+    "MHF_DEVICE", "cuda" if torch.cuda.is_available() else "cpu"))
+DTYPE = torch.float32 if DEVICE.type == "cuda" else torch.float64
 
 SEED = 0
 OBS_DIM = 10
@@ -91,7 +101,7 @@ def mlp(sizes: list[int]) -> nn.Sequential:
     layers = []
     for a, b in zip(sizes[:-1], sizes[1:]):
         layers += [nn.Linear(a, b), nn.SiLU()]
-    return nn.Sequential(*layers[:-1]).double()
+    return nn.Sequential(*layers[:-1]).to(DTYPE)
 
 
 class Memory(nn.Module):
@@ -99,8 +109,8 @@ class Memory(nn.Module):
 
     def __init__(self, n_slots: int, dim: int, beta0: float = 20.0):
         super().__init__()
-        self.slots = nn.Parameter(torch.randn(n_slots, dim, dtype=torch.float64))
-        self.log_beta = nn.Parameter(torch.tensor(np.log(beta0), dtype=torch.float64))
+        self.slots = nn.Parameter(torch.randn(n_slots, dim, dtype=DTYPE))
+        self.log_beta = nn.Parameter(torch.tensor(np.log(beta0), dtype=DTYPE))
 
     @property
     def beta(self) -> Tensor:
@@ -113,20 +123,27 @@ class Memory(nn.Module):
     def retract(self, z: Tensor) -> Tensor:              # one Hopfield update
         return self.attention(z) @ self.slots
 
-    def tangent_projector(self, z: Tensor) -> Tensor:
+    def tangent_projector(self, z: Tensor, iters: int = 30) -> Tensor:
         """Stop-grad rank-1 tangent projector from the attention covariance.
 
-        Top eigenvector of ``C(z) = sum_a p_a (xi_a - mu)(xi_a - mu)^T`` -- the
-        same construction VDMFrameField._frames_for uses, at d=1, batched.
+        Top eigenvector of ``C(z) = sum_a p_a (xi_a - mu)(xi_a - mu)^T`` via
+        power iteration on ``C``. This is orders of magnitude faster than a
+        batched ``eigh``/``svd`` on GPU (small-matrix cuSOLVER calls serialize
+        badly) and, being pure matmul, it never hits the fp32 convergence
+        failures ``eigh`` throws on near-degenerate covariances early in
+        training. Enough iters to resolve the tangent given the spectral gap.
         """
         with torch.no_grad():
             p = self.attention(z)                        # (B, M)
-            mu = p @ self.slots                          # (B, p)
-            X = self.slots[None, :, :] - mu[:, None, :]  # (B, M, p)
-            C = torch.einsum("bm,bmi,bmj->bij", p, X, X)
-            evals, evecs = torch.linalg.eigh(C)          # ascending
-            q = evecs[:, :, -1]                          # (B, p) top eigenvector
-            return q[:, :, None] * q[:, None, :]         # (B, p, p)
+            X = self.slots[None] - (p @ self.slots)[:, None, :]   # (B, M, p)
+            Y = p.clamp_min(0).sqrt()[:, :, None] * X    # (B, M, p)
+            C = Y.transpose(1, 2) @ Y                    # (B, p, p) = sum p X X^T
+            v = C.sum(2)                                 # (B, p) data-dependent init
+            v = v / v.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            for _ in range(iters):
+                v = torch.einsum("bij,bj->bi", C, v)
+                v = v / v.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            return v[:, :, None] * v[:, None, :]         # (B, p, p)
 
 
 class WorldModel(nn.Module):
@@ -163,25 +180,26 @@ class WorldModel(nn.Module):
 # ── training ──────────────────────────────────────────────────────────────────
 def train(variant: str, data, log_every: int = 1000):
     o_seq, us = data                                     # (n, H+1, D), (n, H)
+    o_seq, us = o_seq.to(DEVICE, DTYPE), us.to(DEVICE, DTYPE)
     H = us.shape[1]
     torch.manual_seed(SEED)                              # same enc/dec init draw
-    model = WorldModel(variant)
+    model = WorldModel(variant).to(DEVICE)
     opt = torch.optim.Adam(model.parameters(), lr=LR)
     g = torch.Generator().manual_seed(SEED + 7)
     n = o_seq.shape[0]
     curves = {"recon": [], "pred": [], "latent": []}
     for step in range(STEPS):
-        idx = torch.randint(0, n, (BATCH,), generator=g)
+        idx = torch.randint(0, n, (BATCH,), generator=g).to(DEVICE)
         ob, ub = o_seq[idx], us[idx]
         z = model.enc(ob[:, 0])
         recon = ((model.dec(z) - ob[:, 0]) ** 2).mean()
         loss = recon
-        anchor = torch.zeros(())
+        anchor = torch.zeros((), device=DEVICE, dtype=DTYPE)
         if hasattr(model, "mem"):
             # encoded states should be (near) fixed points of the memory
             anchor = ((model.mem.retract(z.detach()) - z.detach()) ** 2).mean()
             loss = loss + anchor
-        pred = latent = torch.zeros(())
+        pred = latent = torch.zeros((), device=DEVICE, dtype=DTYPE)
         if step >= WARMUP:
             # BPTT through an H-step open-loop rollout (identical for all
             # variants): penalizes compounding error, which a state-independent
@@ -190,7 +208,7 @@ def train(variant: str, data, log_every: int = 1000):
             # RAMP): full-depth BPTT while the walk geometry is immature lets
             # the encoder escape the memory instead of learning dynamics.
             Hc = 1 if step < RAMP else H
-            unit_acc = torch.zeros(())
+            unit_acc = torch.zeros((), device=DEVICE, dtype=DTYPE)
             for h in range(Hc):
                 z, unit = model.step(z, ub[:, h])
                 pred = pred + ((model.dec(z) - ob[:, h + 1]) ** 2).mean()
@@ -215,13 +233,14 @@ def train(variant: str, data, log_every: int = 1000):
 # ── evaluation ────────────────────────────────────────────────────────────────
 @torch.no_grad()
 def evaluate(model: WorldModel, env: CircleEnv) -> dict:
+    md = lambda x: x.to(DEVICE, DTYPE)                    # cast env tensors to model
     th_grid = torch.linspace(0, 2 * np.pi, 400, dtype=torch.float64)[:-1]
-    Z = model.enc(env.obs(th_grid, noise=False))         # (n, 3)
+    Z = model.enc(md(env.obs(th_grid, noise=False)))     # (n, 3)
 
     # topology: winding number of the encoded circle in its top-2 PCA plane
     Zc = Z - Z.mean(0)
     _, _, Vh = torch.linalg.svd(Zc, full_matrices=False)
-    xy = (Zc @ Vh[:2].T).numpy()
+    xy = (Zc @ Vh[:2].T).cpu().numpy()
     ang = np.unwrap(np.arctan2(xy[:, 1], xy[:, 0]))
     winding = float((ang[-1] - ang[0]) / (2 * np.pi))
     scale = float(Zc.norm(dim=1).mean())
@@ -230,12 +249,12 @@ def evaluate(model: WorldModel, env: CircleEnv) -> dict:
     K = 20
     u_step = torch.full((64,), 2 * np.pi / K, dtype=torch.float64)
     th0 = torch.linspace(0, 2 * np.pi, 64, dtype=torch.float64)
-    z = z0 = model.enc(env.obs(th0, noise=False))
+    z = z0 = model.enc(md(env.obs(th0, noise=False)))
     for _ in range(K):
-        z = model.step(z, u_step)[0]
+        z = model.step(z, md(u_step))[0]
     closure_lat = float((z - z0).norm(dim=1).mean()) / max(scale, 1e-9)
     o_scale = float(env.obs(th0, noise=False).norm(dim=1).mean())
-    closure_obs = float((model.dec(z) - env.obs(th0, noise=False))
+    closure_obs = float((model.dec(z) - md(env.obs(th0, noise=False)))
                         .norm(dim=1).mean()) / o_scale
 
     # open-loop rollout error vs horizon (obs space, relative)
@@ -243,21 +262,21 @@ def evaluate(model: WorldModel, env: CircleEnv) -> dict:
     m, H = 100, 30
     th = 2 * np.pi * torch.rand(m, generator=g, dtype=torch.float64)
     us = ACTION_MAX * (2 * torch.rand(H, m, generator=g, dtype=torch.float64) - 1)
-    z = model.enc(env.obs(th, noise=False))
+    z = model.enc(md(env.obs(th, noise=False)))
     err_h = []
     for h in range(H):
-        z = model.step(z, us[h])[0]
+        z = model.step(z, md(us[h]))[0]
         th = (th + us[h]) % (2 * np.pi)
-        err_h.append(float((model.dec(z) - env.obs(th, noise=False))
+        err_h.append(float((model.dec(z) - md(env.obs(th, noise=False)))
                            .norm(dim=1).mean()) / o_scale)
 
     # action compositionality: u in one step vs two half steps
     g2 = torch.Generator().manual_seed(321)
     thc = 2 * np.pi * torch.rand(256, generator=g2, dtype=torch.float64)
     uc = ACTION_MAX * (2 * torch.rand(256, generator=g2, dtype=torch.float64) - 1)
-    zc = model.enc(env.obs(thc, noise=False))
-    whole = model.step(zc, uc)[0]
-    half = model.step(model.step(zc, uc / 2)[0], uc / 2)[0]
+    zc = model.enc(md(env.obs(thc, noise=False)))
+    whole = model.step(zc, md(uc))[0]
+    half = model.step(model.step(zc, md(uc / 2))[0], md(uc / 2))[0]
     compose = float((whole - half).norm(dim=1).mean()) / max(scale, 1e-9)
 
     out = {}
@@ -288,7 +307,7 @@ def plot_latents(latents: dict, th_grid: np.ndarray, save_path: Path) -> None:
     fig = plt.figure(figsize=(15, 5))
     for i, (name, Z) in enumerate(latents.items(), start=1):
         ax = fig.add_subplot(1, 3, i, projection="3d")
-        Z = Z.numpy()
+        Z = Z.cpu().numpy()
         sc = ax.scatter(Z[:, 0], Z[:, 1], Z[:, 2], c=th_grid, cmap="hsv", s=8)
         ax.set_title(name)
         fig.colorbar(sc, ax=ax, label=r"$\theta$", shrink=0.6)

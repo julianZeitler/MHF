@@ -26,6 +26,7 @@ Manifolds (all at LATENT_DIM=128):
 
 Outputs -> logs/<ts>_torus_wm/.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -38,6 +39,13 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from runs import run_dir, save_json
+
+# See wm_s1.py: CUDA -> float32 (fp64 is ~1/64 on consumer GPUs), CPU -> float64.
+# Environments generate float64 on CPU; cast to (DEVICE, DTYPE) at the model
+# boundary. Override with MHF_DEVICE=cpu|cuda.
+DEVICE = torch.device(os.environ.get(
+    "MHF_DEVICE", "cuda" if torch.cuda.is_available() else "cpu"))
+DTYPE = torch.float32 if DEVICE.type == "cuda" else torch.float64
 
 SEED = 0
 OBS_DIM = 16
@@ -116,14 +124,14 @@ def mlp(sizes: list[int]) -> nn.Sequential:
     layers = []
     for x, y in zip(sizes[:-1], sizes[1:]):
         layers += [nn.Linear(x, y), nn.SiLU()]
-    return nn.Sequential(*layers[:-1]).double()
+    return nn.Sequential(*layers[:-1]).to(DTYPE)
 
 
 class Memory(nn.Module):
     def __init__(self, n_slots: int, dim: int, beta0: float = 20.0):
         super().__init__()
-        self.slots = nn.Parameter(torch.randn(n_slots, dim, dtype=torch.float64))
-        self.log_beta = nn.Parameter(torch.tensor(np.log(beta0), dtype=torch.float64))
+        self.slots = nn.Parameter(torch.randn(n_slots, dim, dtype=DTYPE))
+        self.log_beta = nn.Parameter(torch.tensor(np.log(beta0), dtype=DTYPE))
 
     @property
     def beta(self) -> Tensor:
@@ -135,15 +143,24 @@ class Memory(nn.Module):
     def retract(self, z: Tensor) -> Tensor:
         return self.attention(z) @ self.slots
 
-    def tangent_frame(self, z: Tensor, k: int) -> Tensor:
-        """Stop-grad orthonormal top-k tangent basis Q (B, dim, k) via low-rank SVD
-        of the attention-weighted, centered slot cloud."""
+    def tangent_frame(self, z: Tensor, k: int, iters: int = 20) -> Tensor:
+        """Stop-grad orthonormal top-k tangent basis Q (B, dim, k) of the
+        attention-weighted, centered slot cloud.
+
+        Top-k right singular subspace of ``Y = sqrt(p) (xi - mu)`` == top-k
+        eigenspace of ``C = Y^T Y``, computed by orthogonal (subspace) iteration:
+        pure batched matmul + a tiny (dim x k) QR per step. Much faster than a
+        batched ``svd`` on GPU and free of its fp32 convergence failures on
+        near-degenerate clouds early in training."""
         with torch.no_grad():
             p = self.attention(z)
             X = self.slots[None] - (p @ self.slots)[:, None, :]
             Y = p.clamp_min(0).sqrt()[:, :, None] * X            # (B, M, dim)
-            _, _, Vh = torch.linalg.svd(Y, full_matrices=False)
-            return Vh[:, :k, :].transpose(1, 2)                  # (B, dim, k)
+            C = Y.transpose(1, 2) @ Y                            # (B, dim, dim)
+            V, _ = torch.linalg.qr(C[:, :, :k])                  # (B, dim, k) init
+            for _ in range(iters):
+                V, _ = torch.linalg.qr(C @ V)
+            return V                                             # (B, dim, k)
 
 
 class TorusWM(nn.Module):
@@ -169,7 +186,7 @@ class TorusWM(nn.Module):
         z_next = self.mem.retract(z + delta)
         norms = e.norm(dim=2)                             # (B, K)
         gram = torch.einsum("bnd,bmd->bnm", e, e)         # (B, K, K)
-        eye = torch.eye(self.K, dtype=e.dtype)
+        eye = torch.eye(self.K, dtype=e.dtype, device=e.device)
         off = (gram * (1 - eye)) ** 2
         frame_pen = ((norms - 1) ** 2).sum(1) + 0.5 * off.sum((1, 2))
         return z_next, frame_pen
@@ -178,23 +195,24 @@ class TorusWM(nn.Module):
 # ── training ──────────────────────────────────────────────────────────────────
 def train(env: ManifoldEnv, n_slots: int, data, log_every: int = 1000):
     o_seq, us = data
+    o_seq, us = o_seq.to(DEVICE, DTYPE), us.to(DEVICE, DTYPE)
     H = us.shape[1]
     torch.manual_seed(SEED)
-    model = TorusWM(env.K, n_slots)
+    model = TorusWM(env.K, n_slots).to(DEVICE)
     opt = torch.optim.Adam(model.parameters(), lr=LR)
     g = torch.Generator().manual_seed(SEED + 7)
     n = o_seq.shape[0]
     for step in range(STEPS):
-        idx = torch.randint(0, n, (BATCH,), generator=g)
+        idx = torch.randint(0, n, (BATCH,), generator=g).to(DEVICE)
         ob, ub = o_seq[idx], us[idx]
         z = model.enc(ob[:, 0])
         recon = ((model.dec(z) - ob[:, 0]) ** 2).mean()
         anchor = ((model.mem.retract(z.detach()) - z.detach()) ** 2).mean()
         loss = recon + anchor
-        pred = latent = torch.zeros(())
+        pred = latent = torch.zeros((), device=DEVICE, dtype=DTYPE)
         if step >= WARMUP:
             Hc = 1 if step < RAMP else H
-            frame_acc = torch.zeros(())
+            frame_acc = torch.zeros((), device=DEVICE, dtype=DTYPE)
             for h in range(Hc):
                 z, fpen = model.step(z, ub[:, h])
                 pred = pred + ((model.dec(z) - ob[:, h + 1]) ** 2).mean()
@@ -222,21 +240,22 @@ def cycle_winding(model, env, knob: int, base: Tensor) -> float:
         ang[:, 0] = torch.linspace(0.15, np.pi - 0.15, len(t))
     else:
         ang[:, knob] = t
-    Z = model.enc(env.obs(ang, noise=False))
+    Z = model.enc(env.obs(ang, noise=False).to(DEVICE, DTYPE))
     Zc = Z - Z.mean(0)
     _, _, Vh = torch.linalg.svd(Zc, full_matrices=False)
-    xy = (Zc @ Vh[:2].T).numpy()
+    xy = (Zc @ Vh[:2].T).cpu().numpy()
     a = np.unwrap(np.arctan2(xy[:, 1], xy[:, 0]))
     return float((a[-1] - a[0]) / (2 * np.pi))
 
 
 @torch.no_grad()
 def evaluate(model: TorusWM, env: ManifoldEnv) -> tuple[dict, Tensor]:
+    md = lambda x: x.to(DEVICE, DTYPE)                    # cast env tensors to model
     K = env.K
     g = torch.Generator().manual_seed(7)
     M = 1500
     ang = env.sample_state(M, g)
-    Z0 = model.enc(env.obs(ang, noise=False))
+    Z0 = model.enc(md(env.obs(ang, noise=False)))
     scale = float((Z0 - Z0.mean(0)).norm(dim=1).mean())
 
     # true tangent frame via finite differences along each knob (K-general)
@@ -244,8 +263,8 @@ def evaluate(model: TorusWM, env: ManifoldEnv) -> tuple[dict, Tensor]:
     T = []
     for i in range(K):
         du = torch.zeros_like(ang); du[:, i] = eps
-        zp = model.enc(env.obs(env.step_state(ang, du), noise=False))
-        zm = model.enc(env.obs(env.step_state(ang, -du), noise=False))
+        zp = model.enc(md(env.obs(env.step_state(ang, du), noise=False)))
+        zm = model.enc(md(env.obs(env.step_state(ang, -du), noise=False)))
         T.append((zp - zm) / (2 * eps))
     T = torch.stack(T, dim=1)                             # (M, K, D)
     E = model.frame(Z0)                                   # (M, K, D)
@@ -268,9 +287,9 @@ def evaluate(model: TorusWM, env: ManifoldEnv) -> tuple[dict, Tensor]:
     # commutativity of knobs 0 and 1: (u0) then (u1) vs (u1) then (u0)
     g2 = torch.Generator().manual_seed(321)
     mm = 256
-    zc = model.enc(env.obs(env.sample_state(mm, g2), noise=False))
-    u0 = torch.zeros(mm, K, dtype=torch.float64); u0[:, 0] = ACTION_MAX * 0.6
-    u1 = torch.zeros(mm, K, dtype=torch.float64); u1[:, 1] = ACTION_MAX * 0.6
+    zc = model.enc(md(env.obs(env.sample_state(mm, g2), noise=False)))
+    u0 = torch.zeros(mm, K, device=DEVICE, dtype=DTYPE); u0[:, 0] = ACTION_MAX * 0.6
+    u1 = torch.zeros(mm, K, device=DEVICE, dtype=DTYPE); u1[:, 1] = ACTION_MAX * 0.6
     p01 = model.step(model.step(zc, u0)[0], u1)[0]
     p10 = model.step(model.step(zc, u1)[0], u0)[0]
     commute = float((p01 - p10).norm(dim=1).mean()) / max(scale, 1e-9)
@@ -280,12 +299,12 @@ def evaluate(model: TorusWM, env: ManifoldEnv) -> tuple[dict, Tensor]:
     mr, Hr = 100, 20
     ar = env.sample_state(mr, g3)
     us = ACTION_MAX * (2 * torch.rand(Hr, mr, K, generator=g3, dtype=torch.float64) - 1)
-    z = model.enc(env.obs(ar, noise=False))
+    z = model.enc(md(env.obs(ar, noise=False)))
     o_scale = float(env.obs(ar, noise=False).norm(dim=1).mean())
     for h in range(Hr):
-        z = model.step(z, us[h])[0]
+        z = model.step(z, md(us[h]))[0]
         ar = env.step_state(ar, us[h])
-    roll = float((model.dec(z) - env.obs(ar, noise=False)).norm(dim=1).mean()) / o_scale
+    roll = float((model.dec(z) - md(env.obs(ar, noise=False))).norm(dim=1).mean()) / o_scale
 
     base = env.sample_state(1, torch.Generator().manual_seed(5))[0]
     windings = [round(cycle_winding(model, env, i, base), 3) for i in range(K)]
